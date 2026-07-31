@@ -105,15 +105,17 @@ STRINGS: dict[str, dict[str, str]] = {
         "Back": "Назад",
         "MenuPrompt": "Введите команду:",
         # ── Ownership scan (macOS addition) ──
-        "ScanWarn": "Сначала бесплатно (через iTunes) найдёт удалённые из App Store среди {0} приложений каталога, затем опросит App Store ТОЛЬКО по удалённым (несколько минут, с паузами).\nЭто ваш ЛИЧНЫЙ Apple ID — частые запросы могут привести к временному ограничению аккаунта.",
+        "ScanWarn": "Публично проверит {0} приложений каталога (результаты кэшируются на 24 часа).\nК Apple ID обратится только по новым удалённым приложениям и прошлым ошибкам; подтверждённые результаты этого аккаунта повторно не запрашиваются.",
         "ScanConfirm": "Запустить скан? (1 — да, 0 — отмена)",
         "ScanFiltering": "Ищу удалённые из стора (iTunes, без риска для аккаунта)...",
-        "ScanDoneMsg": "Готово: удалено из стора — {0}, из них доступно вам — {1}.",
+        "ScanDoneMsg": "Готово: удалено — {0}; можно восстановить — {1}; запросов к аккаунту сейчас — {2}; ошибок — {3}.",
+        "ScanUnknownStore": "Публичная проверка не ответила для {0} ID — они пропущены, а не помечены удалёнными.",
         "ScanRemovedHeader": "Удалены из стора и доступны вам ({0}) — восстановить можно так:",
         "ScanNotOwnedHeader": "Удалены из стора, но не куплены вами ({0}):",
+        "ScanErrorHeader": "Не удалось достоверно проверить ({0}); они будут повторены позже:",
         "ScanNoRecoverable": "Среди удалённых из стора нет приложений, которыми владеет этот Apple ID.",
         "ScanCancelled": "Скан прерван.",
-        "ScanSaved": "Результат сохранён: Lists/Owned_scan.json",
+        "ScanSaved": "Результат сохранён в отдельном кэше этого Apple ID (email в имени файла не хранится).",
     },
     "EN": {
         # ── Main menu (15 items) ──
@@ -209,15 +211,17 @@ STRINGS: dict[str, dict[str, str]] = {
         "Back": "Back",
         "MenuPrompt": "Enter a command:",
         # ── Ownership scan (macOS addition) ──
-        "ScanWarn": "First finds (free, via iTunes) which of the {0} catalog apps are removed from the App Store, then probes the App Store ONLY for those (a few minutes, with pauses).\nThis is your PERSONAL Apple ID — frequent requests can lead to a temporary account limit.",
+        "ScanWarn": "Publicly checks the {0} catalog apps (answers are cached for 24 hours).\nYour Apple ID is queried only for newly removed apps and previous errors; confirmed results for this account are reused.",
         "ScanConfirm": "Start the scan? (1 = yes, 0 = cancel)",
         "ScanFiltering": "Finding apps removed from the store (iTunes, no account risk)...",
-        "ScanDoneMsg": "Done: removed from the store — {0}, of those available to you — {1}.",
+        "ScanDoneMsg": "Done: removed — {0}; recoverable — {1}; account requests this run — {2}; errors — {3}.",
+        "ScanUnknownStore": "The public lookup did not answer for {0} ID(s); they were skipped, not marked as removed.",
         "ScanRemovedHeader": "Removed from the store and available to you ({0}) — recoverable this way:",
         "ScanNotOwnedHeader": "Removed from the store but not owned by you ({0}):",
+        "ScanErrorHeader": "Could not reliably check ({0}); these will be retried later:",
         "ScanNoRecoverable": "None of the removed-from-store apps are owned by this Apple ID.",
         "ScanCancelled": "Scan aborted.",
-        "ScanSaved": "Result saved: Lists/Owned_scan.json",
+        "ScanSaved": "Result saved in this Apple ID's separate cache (the email is not stored in its filename).",
     },
 }
 

@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""CLI wrapper around ipa_install.scan — probe which catalog apps this Apple ID owns,
-classify the owned ones (removed-from-store vs in-store), and save the shared
-Lists/Owned_scan.json (also read by the GUI and the TUI's menu 16).
+"""CLI wrapper around the account-scoped incremental ownership scan.
 
   python3 tools/scan_owned.py            # full catalog
   python3 tools/scan_owned.py --limit 5  # first 5 (mechanism check)
@@ -15,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from ipa_install import library, scan  # noqa: E402
+from ipa_install import ipatool, library, scan  # noqa: E402
 
 
 def main() -> int:
@@ -30,18 +28,23 @@ def main() -> int:
     else:
         entries = catalog[:limit] if limit else catalog
 
-    def on_progress(i, total, app_id, name, owned):
-        print(f"[{i}/{total}] {'OWNED' if owned else 'no':5} {app_id}  {name}", flush=True)
+    info = ipatool.auth_info()
+    email = str(info.get("email", "")).strip()
+    if not email:
+        print("Not logged in.", file=sys.stderr)
+        return 1
 
-    res = scan.scan_catalog(entries, on_progress=on_progress)
-    scan.save_owned_scan(res["removed"], res["in_store"])
+    def on_progress(i, total, app_id, name, result):
+        print(f"[{i}/{total}] {result.state.value:8} {app_id}  {name}", flush=True)
 
-    print(f"\nowned: {len(res['owned'])} | removed: {len(res['removed'])} | "
-          f"in_store: {len(res['in_store'])} | scanned: {res['scanned']}/{res['total']}")
-    print(f"\n=== OWNED but REMOVED from the App Store ({len(res['removed'])}) ===")
-    for e in sorted(res["removed"], key=lambda x: x["name"].lower()):
+    res = scan.scan_catalog(entries, account_email=email, on_progress=on_progress)
+
+    print(f"\nremoved: {res['removed_total']} | recoverable: {len(res['removed_owned'])} | "
+          f"errors: {len(res['errors'])} | account requests: {res['scanned']}/{res['pending_total']}")
+    print(f"\n=== OWNED but REMOVED from the App Store ({len(res['removed_owned'])}) ===")
+    for e in res["removed_owned"]:
         print(f"  {e['appid']}  {e['name']}")
-    print("\nsaved → Lists/Owned_scan.json")
+    print(f"\nsaved → {scan.ownership_cache_path(email)}")
     return 0
 
 

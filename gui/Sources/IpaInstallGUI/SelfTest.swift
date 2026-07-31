@@ -32,6 +32,14 @@ func runSelfTest() -> Bool {
     check("parse JSON past leading line",
           (Backend.jsonObject(from: purchaseOut)?["success"] as? Bool) == true)
 
+    // GUI login must explicitly pass -p/--auth-code. The bundled ipatool rejects
+    // hidden prompts when it is launched without a fully interactive terminal.
+    let loginArgs = Backend.authLoginArguments(email: "user@example.com", password: "secret", authCode: "123456")
+    check("login argv includes password",
+          loginArgs == ["--format", "json", "auth", "login", "-e", "user@example.com", "-p", "secret", "--auth-code", "123456"])
+    let loginArgsNo2FA = Backend.authLoginArguments(email: "user@example.com", password: "secret", authCode: nil)
+    check("login argv omits absent 2FA", !loginArgsNo2FA.contains("--auth-code"))
+
     // offline name list keyed by numeric id (matches the bundled asset)
     let name = backend.githubName(appID: "481627348")
     check("github name lookup", name == "2ГИС", String(describing: name))
@@ -67,13 +75,30 @@ func runSelfTest() -> Bool {
     _ = backend.loadSavedList(purchased: true)
     check("loadSavedList runs", true)
 
-    // ownership-scan persistence round-trips (read whatever Lists/Owned_scan.json holds)
-    if let owned = backend.loadOwnedScan() {
-        check("loadOwnedScan parses", owned.removedOwned.count + owned.removedNotOwned.count >= 0,
-              "\(owned.removedOwned.count) recoverable / \(owned.removedNotOwned.count) removed-not-owned")
+    // Ownership caches are scoped by a normalized, one-way account hash. The old
+    // shared Lists/Owned_scan.json must never be consulted for a new account.
+    let keyA = Backend.accountKey(email: " User@Example.com ")
+    let keyB = Backend.accountKey(email: "user@example.com")
+    check("account cache key is normalized", keyA == keyB && keyA.count == 64, keyA)
+    let cachePath = backend.ownershipCacheFile(accountEmail: "user@example.com").lastPathComponent
+    check("ownership cache filename hides email",
+          cachePath.hasPrefix("Owned_scan_v2_") && !cachePath.contains("user"), cachePath)
+    if let owned = backend.loadOwnedScan(accountEmail: "selftest-missing@example.invalid") {
+        check("account-scoped scan parses", owned.removedOwned.count + owned.removedNotOwned.count
+              + owned.errors.count >= 0)
     } else {
-        check("loadOwnedScan absent is fine", true, "no scan yet")
+        check("account-scoped scan absent is fine", true, "no cache for test account")
     }
+    check("explicit license denial is not-owned",
+          Backend.classifyOwnershipFailure(
+            output: "Error: you must purchase this app first.", timedOut: false, exitCode: 1
+          ).state == .notOwned)
+    check("transient failure stays error",
+          Backend.classifyOwnershipFailure(
+            output: "temporary network failure", timedOut: false, exitCode: 1
+          ).state == .error)
+    check("probe timeout stays error",
+          Backend.classifyOwnershipFailure(output: "", timedOut: true, exitCode: 15).state == .error)
 
     // ipatool actually launches (auth info returns or throws a *non-launch* error)
     do {

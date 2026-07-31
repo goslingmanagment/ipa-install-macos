@@ -10,7 +10,7 @@ download App Store apps with an Apple ID and **install them onto a connected iPh
 It is a thin wrapper around two binaries — `ipatool` (download) and `ideviceinstaller` (install).
 The end goal is **install‑to‑device**, not just downloading.
 
-## Current state snapshot (2026‑07‑05)
+## Current state snapshot (2026‑07‑30)
 
 **Done**
 - Reverse‑engineered the original: PowerShell menu + two bundled binaries.
@@ -29,20 +29,24 @@ The end goal is **install‑to‑device**, not just downloading.
   mirrors `i18n.py`), `Backend.swift` (mirrors `ipatool.py`/`device.py`/`library.py`), `AppState.swift`,
   `Views.swift` (Account/Store/Lists/Device tabs + top bar: language/clear‑data/GitHub), `SelfTest.swift`.
   `swift build` clean; `--selftest` 18 checks green; `build_app.sh` → `IpaInstall.app`.
-- **Ownership scan (macOS extra)**: `ipa_install/scan.py`, two-phase + account-frugal — (1) free
-  iTunes Lookup API filters the catalog to apps **removed from the store**; (2) probe ownership only on
-  those (`download` minus `--purchase`: not-owned fails fast, owned starts transferring → aborted). Result
-  `{removedOwned, removedNotOwned}` → `Lists/Owned_scan.json`. Surfaced as TUI menu **16** and the GUI
-  Lists tab **Scan my apps** (sources "Мои — удалены из App Store" / "Удалены — не куплены").
+- **Low-request ownership scan (macOS extra)**: public availability is cached per ID for 24h and
+  batched by 100; authenticated checks run only for new confirmed-removed IDs and prior errors.
+  Results are tri-state (`owned` / `notOwned` / `error`) and cached separately per SHA-256 account key
+  in `Lists/Owned_scan_v2_*.json`; legacy global `Owned_scan.json` is ignored. GUI also supports a
+  targeted ID check (at most one account request). See `docs/ownership-scan.md`.
 - Reference repos (not kept locally — re‑clone if needed): `kda2495/IPA_Downloader` (orig `446a038`),
   `Sorvigolova/ipatool` (`74f4247`).
 - **Phase 1 validated on real hardware** (2026‑07): the user downloaded apps and installed them onto
   a physical device — the port works end‑to‑end.
 - **Shipped (2026‑07‑05):** public repo https://github.com/goslingmanagment/ipa-install-macos,
   Release v0.1.0 (standalone `IpaInstall.app` + `ipatool` binary as assets). Release‑prep hardening:
-  download via private temp subdir (no mtime races), GUI login feeds secrets over a PTY stdin (never
-  argv), `.app` runs standalone (bundled engine; data in `~/Library/Application Support/IpaInstall`,
+  download via private temp subdir (no mtime races), `.app` runs standalone (bundled engine; data in
+  `~/Library/Application Support/IpaInstall`,
   downloads in `~/Downloads/IPA`).
+- **GUI login compatibility fix (2026-07-30):** the bundled C++ ipatool rejects password prompts when
+  launched by the GUI, even with a synthetic PTY. The GUI now passes `-p`/`--auth-code` on argv and
+  clearly warns that same-user local processes can briefly observe those arguments. Secrets are not
+  stored or logged by this app.
 
 **Not done yet**
 - No notarization (users clear quarantine with `xattr -cr`); needs an Apple Developer account.

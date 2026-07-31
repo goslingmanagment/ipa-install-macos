@@ -28,7 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from ipa_install import config, ipatool, device, library, tui  # noqa: E402
+from ipa_install import config, ipatool, device, library, scan, tui  # noqa: E402
 
 _failures: list[str] = []
 
@@ -105,6 +105,10 @@ if cmd == "get-version-metadata":
 if cmd == "download":
     out = val("-o") or val("--output") or "."
     appid = val("-i") or "111"
+    if appid == "999":
+        sys.stderr.write("Error: you must purchase this app first.\n"); sys.exit(1)
+    if appid == "998":
+        sys.stderr.write("Download error: temporary network failure\n"); sys.exit(1)
     sys.stderr.write("Downloading: 100%% (1/1 MB)\n")  # progress noise on stderr
     p = os.path.join(out, "com.a_%s_1.0.ipa" % appid)
     info = {"CFBundleName":"Alpha","CFBundleDisplayName":"Alpha","CFBundleShortVersionString":"1.0","MinimumOSVersion":"14.0","CFBundleIdentifier":"com.a"}
@@ -257,7 +261,95 @@ def test_ipatool(tmp: Path, fake_ipatool: Path):
     check("auth_info shape", info.get("email") == "test@example.com")
 
 
-# ── 4. Scripted TUI dispatch ─────────────────────────────────────────────────────
+# ── 4. Ownership scan caching / tri-state ───────────────────────────────────────
+def test_ownership_scan(tmp: Path, fake_ipatool: Path):
+    print("ownership scan (offline fakes)")
+    lists_dir = tmp / "OwnershipLists"
+    lists_dir.mkdir()
+    config.LISTS_DIR = lists_dir
+    config.IPATOOL = str(fake_ipatool)
+
+    # The real probe differentiates an actual transfer, a license denial, and a
+    # transient failure. Errors must never become "not owned".
+    check("probe owned", scan.probe_ownership("111").state == scan.OwnershipState.OWNED)
+    check("probe not-owned", scan.probe_ownership("999").state == scan.OwnershipState.NOT_OWNED)
+    check("probe error", scan.probe_ownership("998").state == scan.OwnershipState.ERROR)
+
+    key_a = scan.account_key(" User@Example.com ")
+    key_b = scan.account_key("user@example.com")
+    check("account key normalized", key_a == key_b and len(key_a) == 64, key_a)
+    check("cache filename hides email", "user" not in scan.ownership_cache_path("user@example.com").name)
+
+    # A legacy global cache is deliberately ignored.
+    (lists_dir / "Owned_scan.json").write_text(
+        '{"removedOwned":[{"appid":"111","name":"Wrong account"}]}', encoding="utf-8"
+    )
+    check("legacy shared cache ignored", scan.load_owned_scan("user@example.com") is None)
+
+    # Public lookup: successful answers cache per ID; failed IDs remain unknown.
+    original_urlopen = scan.urllib.request.urlopen
+    try:
+        scan.urllib.request.urlopen = lambda *_args, **_kwargs: io.StringIO(
+            '{"resultCount":1,"results":[{"trackId":111}]}'
+        )
+        public1 = scan.store_availability(["111", "222"], cache_ttl=3600)
+        check("public lookup tri-state", public1.available == {"111"} and public1.removed == {"222"})
+        scan.urllib.request.urlopen = lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("offline"))
+        public2 = scan.store_availability(["111", "222"], cache_ttl=3600)
+        check("public lookup reuses cache", public2.request_count == 0
+              and public2.available == {"111"} and public2.removed == {"222"})
+        public3 = scan.store_availability(["333"], cache_ttl=3600)
+        check("public failure stays unknown", public3.unknown == {"333"} and not public3.removed)
+    finally:
+        scan.urllib.request.urlopen = original_urlopen
+
+    # Full scan probes only missing/error entries. Second run retries the error;
+    # third run performs zero account requests. A different Apple ID has no access
+    # to these cached answers.
+    original_store = scan.store_availability
+    original_probe = scan.probe_ownership
+    calls: list[str] = []
+    try:
+        scan.store_availability = lambda ids, country="ru": scan.StoreAvailabilityResult(
+            available={"111"}, removed={"999", "998"}, unknown=set(), cached_count=0, request_count=1
+        )
+
+        def first_probe(app_id):
+            calls.append(app_id)
+            return (scan.OwnershipProbeResult(scan.OwnershipState.NOT_OWNED) if app_id == "999"
+                    else scan.OwnershipProbeResult(scan.OwnershipState.ERROR, "temporary"))
+
+        scan.probe_ownership = first_probe
+        entries = [("111", "Available"), ("999", "Not mine"), ("998", "Retry me")]
+        first = scan.scan_catalog(entries, "user@example.com", delay=0)
+        check("first scan probes removed only", calls == ["999", "998"], repr(calls))
+        check("scan keeps error separate", len(first["removed_not_owned"]) == 1 and len(first["errors"]) == 1)
+
+        calls.clear()
+        scan.probe_ownership = lambda app_id: (
+            calls.append(app_id) or scan.OwnershipProbeResult(scan.OwnershipState.OWNED)
+        )
+        second = scan.scan_catalog(entries, "user@example.com", delay=0)
+        check("second scan retries errors only", calls == ["998"], repr(calls))
+        check("second scan merges cached answers", len(second["removed_owned"]) == 1
+              and len(second["removed_not_owned"]) == 1 and not second["errors"])
+
+        calls.clear()
+        third = scan.scan_catalog(entries, "user@example.com", delay=0)
+        check("third scan makes zero account requests", calls == [] and third["pending_total"] == 0)
+        scan.store_availability = lambda ids, country="ru": scan.StoreAvailabilityResult(
+            available={"111"}, removed={"999"}, unknown={"998"}, cached_count=0, request_count=1
+        )
+        fourth = scan.scan_catalog(entries, "user@example.com", delay=0)
+        check("public unknown preserves cached result without probing",
+              calls == [] and len(fourth["removed_owned"]) == 1 and fourth["store_unknown"] == 1)
+        check("other account cache isolated", scan.load_owned_scan("other@example.com") is None)
+    finally:
+        scan.store_availability = original_store
+        scan.probe_ownership = original_probe
+
+
+# ── 5. Scripted TUI dispatch ─────────────────────────────────────────────────────
 def run_dispatch(choice: str, inputs: list[str]) -> str:
     it = iter(inputs)
     buf = io.StringIO()
@@ -370,6 +462,7 @@ def main() -> int:
         test_parse_selection()
         test_library(tmp)
         test_ipatool(tmp, fake_ipatool)
+        test_ownership_scan(tmp, fake_ipatool)
         test_tui(tmp, fake_ipatool)
         test_install_no_device(tmp, fake_ipatool, bind)
 

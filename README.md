@@ -16,8 +16,8 @@ Why: grab an older version of an app, install an app that was pulled from the Ap
 - **Older versions**: list an app's version history and download any of them
 - **Install to device** over USB in one click (`ideviceinstaller`)
 - **Batch operations**: by ID list, saved lists, ranges (`1,3-5`)
-- **Ownership scan** (unique to this port): finds your purchased apps that have been
-  removed from the App Store and shows which are still downloadable
+- **Low-request ownership checks** (unique to this port): check one known App Store ID
+  with at most one account request, or incrementally scan the catalog for removed apps
 - **Two interfaces**: the `IpaInstall.app` GUI and a 15-item terminal menu
 - **Russian and English** UI, switchable live
 - Bundled offline catalog of 450+ popular apps
@@ -68,9 +68,10 @@ the .ipa carries your account's FairPlay license.
 
 ## Security & privacy
 
-- Your Apple ID password and 2FA code are **never stored or logged** by this app: in the
-  terminal, `ipatool` itself prompts for them (hidden input); in the GUI they are fed to
-  the engine through a pseudo-terminal — never via command-line arguments.
+- Your Apple ID password and 2FA code are **never stored or logged** by this app. In the
+  terminal, `ipatool` itself prompts for them (hidden input). The bundled engine cannot
+  prompt reliably from a GUI, so the GUI passes them as short-lived command-line arguments;
+  they can briefly be visible to other processes running as the same macOS user.
 - The session lives in `~/.ipatool/` (encrypted by ipatool, machine-bound).
 - Consider using a secondary Apple ID: Apple may flag accounts that use
   third-party App Store clients.
@@ -91,7 +92,8 @@ IpaInstall.app / python3 -m ipa_install
 ```
 
 For developers: docs map in [docs/](docs/), architecture in
-[docs/architecture.md](docs/architecture.md), AI-session guide in [CLAUDE.md](CLAUDE.md).
+[docs/architecture.md](docs/architecture.md), ownership-cache design in
+[docs/ownership-scan.md](docs/ownership-scan.md), AI-session guide in [CLAUDE.md](CLAUDE.md).
 Offline tests: `python3 tests/run_checks.py` (no network, Apple ID, or device needed);
 GUI self-test: `gui/IpaInstall.app/Contents/MacOS/IpaInstall --selftest`.
 

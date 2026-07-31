@@ -19,6 +19,7 @@ enum ListSource: String, CaseIterable, Identifiable {
     case notPurchased
     case recoverable       // scan result: removed from the store AND owned → re-downloadable
     case removedNotOwned   // scan result: removed from the store but NOT owned
+    case ownershipErrors   // transient/auth/network failures — never treated as "not owned"
 
     var id: String { rawValue }
     var labelKey: String {
@@ -30,9 +31,12 @@ enum ListSource: String, CaseIterable, Identifiable {
         case .notPurchased:    return "PurchasedListMenu3"    // Not purchased apps list
         case .recoverable:     return "RecoverableSource"
         case .removedNotOwned: return "RemovedNotOwnedSource"
+        case .ownershipErrors: return "OwnershipErrorsSource"
         }
     }
-    var isScanResult: Bool { self == .recoverable || self == .removedNotOwned }
+    var isScanResult: Bool {
+        self == .recoverable || self == .removedNotOwned || self == .ownershipErrors
+    }
 }
 
 // Sendable work units for the batch runner (cross the actor boundary into a detached task).
@@ -91,6 +95,7 @@ final class AppState: ObservableObject {
     @Published var scanTotal = 0
     @Published var scanResultExists = false
     @Published var showScanWarning = false
+    @Published var ownershipAppID = ""
     private var cancelScan = false
 
     // Device / library
@@ -105,7 +110,7 @@ final class AppState: ObservableObject {
         self.paths = p
         self.backend = Backend(paths: p)
         self.lang = backend.loadLang()
-        self.scanResultExists = backend.loadOwnedScan() != nil
+        self.scanResultExists = false   // account-scoped; set only after authInfo succeeds
         self.catalogCount = backend.githubCatalog().count
         refreshSession()
     }
@@ -195,6 +200,8 @@ final class AppState: ObservableObject {
             Task {
                 let info = try? await Task.detached { try b.authInfo() }.value
                 self.account = info
+                self.scanResultExists = info.map { b.loadOwnedScan(accountEmail: $0.email) != nil } ?? false
+                if self.listSource.isScanResult { self.reloadListEntriesQuiet() }
             }
             refreshDevices()
             refreshApps()
@@ -217,6 +224,7 @@ final class AppState: ObservableObject {
                 case .success(let info):
                     self.account = info
                     self.loggedIn = true
+                    self.scanResultExists = b.loadOwnedScan(accountEmail: info.email) != nil
                     self.password = ""; self.authCode = ""; self.needsTwoFactor = false
                     self.setStatus(self.S("StatusSignedInAs", info.email))
                     self.refreshDevices(); self.refreshApps()
@@ -236,8 +244,13 @@ final class AppState: ObservableObject {
             self.busy = false
             self.loggedIn = false
             self.account = nil
+            self.scanResultExists = false
             self.results = []
             self.selectedResultIDs = []
+            if self.listSource.isScanResult {
+                self.listEntries = []
+                self.selectedListIDs = []
+            }
             self.setStatus(self.S("StatusSignedOut"))
         }
     }
@@ -368,7 +381,8 @@ final class AppState: ObservableObject {
     }
 
     // ── Lists tab (menus 7-9) ──
-    nonisolated static func entries(for src: ListSource, backend b: Backend) -> [CatalogEntry] {
+    nonisolated static func entries(for src: ListSource, backend b: Backend,
+                                    accountEmail: String?) -> [CatalogEntry] {
         switch src {
         case .catalog:         return b.githubCatalog()
         case .savedDownloaded: return b.loadSavedList(purchased: false)
@@ -380,17 +394,24 @@ final class AppState: ObservableObject {
             let saved = Set(b.loadSavedList(purchased: true).map { $0.id })
             return b.githubCatalog().filter { !saved.contains($0.id) }
         case .recoverable:
-            return b.loadOwnedScan()?.removedOwned ?? []
+            guard let email = accountEmail else { return [] }
+            return b.loadOwnedScan(accountEmail: email)?.removedOwned ?? []
         case .removedNotOwned:
-            return b.loadOwnedScan()?.removedNotOwned ?? []
+            guard let email = accountEmail else { return [] }
+            return b.loadOwnedScan(accountEmail: email)?.removedNotOwned ?? []
+        case .ownershipErrors:
+            guard let email = accountEmail else { return [] }
+            return b.loadOwnedScan(accountEmail: email)?.errors ?? []
         }
     }
 
     func loadListSource() {
-        let b = backend; let src = listSource
+        let b = backend; let src = listSource; let email = account?.email
         busy = true; status = ""; statusIsError = false
         Task {
-            let entries = await Task.detached { AppState.entries(for: src, backend: b) }.value
+            let entries = await Task.detached {
+                AppState.entries(for: src, backend: b, accountEmail: email)
+            }.value
             self.busy = false
             self.listEntries = entries
             self.selectedListIDs = []
@@ -399,6 +420,7 @@ final class AppState: ObservableObject {
                 case .savedDownloaded: self.setStatus(self.S("ErrorHistoryEmpty"), error: true)
                 case .savedPurchased:  self.setStatus(self.S("ErrorPurchasedEmpty"), error: true)
                 case .recoverable, .removedNotOwned: self.setStatus(self.S("OwnedEmptyHint"))
+                case .ownershipErrors: self.setStatus(self.S("OwnershipErrorsEmptyHint"))
                 default:               self.setStatus(self.S("ErrorNoAppsFound"), error: true)
                 }
             }
@@ -408,9 +430,11 @@ final class AppState: ObservableObject {
     // Recompute the visible list entries off the main actor (catalog parse / file reads),
     // without disturbing the current status line. Used after a clear-data action.
     private func reloadListEntriesQuiet() {
-        let b = backend; let src = listSource
+        let b = backend; let src = listSource; let email = account?.email
         Task {
-            let e = await Task.detached { AppState.entries(for: src, backend: b) }.value
+            let e = await Task.detached {
+                AppState.entries(for: src, backend: b, accountEmail: email)
+            }.value
             self.listEntries = e
             self.selectedListIDs = self.selectedListIDs.intersection(Set(e.map { $0.id }))
         }
@@ -439,15 +463,24 @@ final class AppState: ObservableObject {
     }
 
     // ── Ownership scan ──
-    // Probe every catalog app for ownership, then split the owned ones into
-    // "removed from the store" (the apps this tool is essential for) vs "still in store".
+    // Publicly filter the catalog, then probe only removed apps not already known
+    // for this Apple ID. Confirmed results are stable and reused; transient errors
+    // are retried and never silently converted to "not owned".
     func requestOwnershipScan() {
         guard !scanning else { return }
-        showScanWarning = true   // confirm first — this touches the personal Apple ID a lot
+        guard account?.email.isEmpty == false else {
+            setStatus(S("StatusNotSignedIn"), error: true)
+            return
+        }
+        showScanWarning = true
     }
 
     func startOwnershipScan() {
         guard !scanning else { return }
+        guard let email = account?.email, !email.isEmpty else {
+            setStatus(S("StatusNotSignedIn"), error: true)
+            return
+        }
         let b = backend
         let catalog = b.githubCatalog()
         scanning = true
@@ -457,39 +490,131 @@ final class AppState: ObservableObject {
         statusIsError = false
         status = S("ScanFiltering")
         Task {
-            // Phase 1 (free, no account risk): which catalog apps are removed from the store.
-            let removed = await Task.detached { () -> [CatalogEntry] in
-                let inStore = b.storeAvailability(appIDs: catalog.map { $0.id })
-                return catalog.filter { !inStore.contains($0.id) }
+            // Phase 1 (public): cached per app for 24h. A failed lookup is unknown,
+            // never "removed", so it cannot accidentally trigger an account probe.
+            let availability = await Task.detached {
+                b.storeAvailability(appIDs: catalog.map { $0.id })
             }.value
-            self.scanTotal = removed.count
-            self.status = self.S("ScanRunning", "0", "\(removed.count)")
 
-            // Phase 2 (account): probe ownership ONLY on the removed apps.
-            var recoverable: [CatalogEntry] = []
-            var notOwned: [CatalogEntry] = []
-            for (i, e) in removed.enumerated() {
+            // Phase 2 (account): only new items and previous transient errors.
+            var cache = b.loadOwnershipCache(accountEmail: email)
+            let previouslyRemoved = Set(cache.removedAppIDs)
+            let catalogIDs = Set(catalog.map { $0.id })
+            let visibleRemovedIDs = availability.removed.union(
+                previouslyRemoved.intersection(availability.unknown)
+            )
+            let visibleRemoved = catalog.filter { visibleRemovedIDs.contains($0.id) }
+            let confirmedRemoved = catalog.filter { availability.removed.contains($0.id) }
+            // Keep targeted checks for IDs outside the bundled catalog; a catalog
+            // refresh must not erase them from this account's recoverable list.
+            cache.removedAppIDs = Array(visibleRemovedIDs.union(
+                previouslyRemoved.subtracting(catalogIDs)
+            )).sorted()
+            for e in visibleRemoved {
+                if var old = cache.entries[e.id] {
+                    old.name = e.name
+                    cache.entries[e.id] = old
+                }
+            }
+            let pending = confirmedRemoved.filter {
+                guard let old = cache.entries[$0.id] else { return true }
+                return old.state == .error
+            }
+            b.saveOwnershipCache(cache)
+
+            self.scanTotal = pending.count
+            self.status = self.S("ScanRunning", "0", "\(pending.count)")
+            for (i, e) in pending.enumerated() {
                 if self.cancelScan { break }
-                let owned = await Task.detached { b.probeOwnership(appID: e.id) }.value
-                if owned { recoverable.append(e) } else { notOwned.append(e) }
+                let result = await Task.detached { b.probeOwnership(appID: e.id) }.value
+                cache.entries[e.id] = OwnershipCacheEntry(
+                    appid: e.id, name: e.name, state: result.state,
+                    checkedAt: Date().timeIntervalSince1970, message: result.message
+                )
+                b.saveOwnershipCache(cache)   // resumable after cancel/crash
                 self.scanDone = i + 1
-                self.status = self.S("ScanRunning", "\(i + 1)", "\(removed.count)")
-                try? await Task.sleep(nanoseconds: 700_000_000)   // be gentle on the account
+                self.status = self.S("ScanRunning", "\(i + 1)", "\(pending.count)")
+                if i + 1 < pending.count {
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                }
             }
             let cancelled = self.cancelScan
-            b.saveOwnedScan(removedOwned: recoverable, removedNotOwned: notOwned)
+            let snapshot = b.loadOwnedScan(accountEmail: email)
+                ?? OwnedScanSnapshot(removedOwned: [], removedNotOwned: [], errors: [])
             self.scanResultExists = true
             self.scanning = false
             if cancelled {
                 self.setStatus(self.S("ScanCancelledMsg", "\(self.scanDone)", "\(self.scanTotal)"))
             } else {
-                self.setStatus(self.S("ScanDoneMsg", "\(removed.count)", "\(recoverable.count)"))
+                var message = self.S("ScanDoneMsg", "\(visibleRemoved.count)",
+                                     "\(snapshot.removedOwned.count)", "\(pending.count)",
+                                     "\(snapshot.errors.count)")
+                if !availability.unknown.isEmpty {
+                    message += " " + self.S("ScanUnknownStore", "\(availability.unknown.count)")
+                }
+                self.setStatus(message, error: !availability.unknown.isEmpty || !snapshot.errors.isEmpty)
             }
             if self.listSource.isScanResult { self.reloadListEntriesQuiet() }
         }
     }
 
     func cancelOwnershipScan() { cancelScan = true }
+
+    // One public lookup plus at most one authenticated probe. This is the preferred
+    // path when the user already knows an App Store ID (for example, a removed bank app).
+    func checkOwnershipByID() {
+        guard !busy && !scanning else { return }
+        let id = ownershipAppID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, id.allSatisfy(\.isNumber) else {
+            setStatus(S("OwnershipInvalidID"), error: true)
+            return
+        }
+        guard let email = account?.email, !email.isEmpty else {
+            setStatus(S("StatusNotSignedIn"), error: true)
+            return
+        }
+        let b = backend
+        let name = b.githubName(appID: id) ?? "App \(id)"
+        busy = true; status = S("OwnershipCheckingStore", id); statusIsError = false
+        Task {
+            let availability = await Task.detached { b.storeAvailability(appIDs: [id]) }.value
+            if availability.available.contains(id) {
+                if b.loadOwnedScan(accountEmail: email) != nil {
+                    var cache = b.loadOwnershipCache(accountEmail: email)
+                    cache.removedAppIDs.removeAll { $0 == id }
+                    b.saveOwnershipCache(cache)
+                }
+                self.busy = false
+                self.setStatus(self.S("OwnershipAvailable", id))
+                if self.listSource.isScanResult { self.reloadListEntriesQuiet() }
+                return
+            }
+            guard availability.removed.contains(id) else {
+                self.busy = false
+                self.setStatus(self.S("OwnershipStoreUnknown", id), error: true)
+                return
+            }
+
+            self.status = self.S("OwnershipCheckingAccount", id)
+            let result = await Task.detached { b.probeOwnership(appID: id) }.value
+            var cache = b.loadOwnershipCache(accountEmail: email)
+            if !cache.removedAppIDs.contains(id) { cache.removedAppIDs.append(id) }
+            cache.entries[id] = OwnershipCacheEntry(
+                appid: id, name: name, state: result.state,
+                checkedAt: Date().timeIntervalSince1970, message: result.message
+            )
+            b.saveOwnershipCache(cache)
+            self.scanResultExists = true
+            self.busy = false
+            switch result.state {
+            case .owned: self.setStatus(self.S("OwnershipOwnedRemoved", name, id))
+            case .notOwned: self.setStatus(self.S("OwnershipNotOwnedRemoved", name, id))
+            case .error:
+                self.setStatus(self.S("OwnershipCheckError", id, result.message ?? ""), error: true)
+            }
+            if self.listSource.isScanResult { self.reloadListEntriesQuiet() }
+        }
+    }
 
     // ── Device / library ──
     func refreshDevices() {

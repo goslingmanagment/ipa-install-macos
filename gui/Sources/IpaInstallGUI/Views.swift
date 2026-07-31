@@ -216,6 +216,20 @@ struct ListsView: View {
                         .disabled(state.busy)
                     }
                 }
+                HStack {
+                    TextField(state.S("OwnershipIDPlaceholder"), text: $state.ownershipAppID)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 290)
+                        .onSubmit { state.checkOwnershipByID() }
+                    Button { state.checkOwnershipByID() } label: {
+                        Label(state.S("BtnCheckOwnership"), systemImage: "checkmark.shield")
+                    }
+                    .disabled(state.busy || state.scanning)
+                    Text(state.S("OwnershipIDHint"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
                 List(state.listEntries, selection: $state.selectedListIDs) { e in
                     HStack {
                         Text(e.name).fontWeight(.medium)

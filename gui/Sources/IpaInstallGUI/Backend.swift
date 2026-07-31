@@ -3,13 +3,14 @@
 // protocol logic of its own; it shells out to the very same bin/ binaries.
 //
 // GUI differences vs. the terminal version (no TTY available):
-//   • auth login feeds the password (and 2FA code) to ipatool through a PTY
-//     attached as the child's stdin — ipatool only prompts for a hidden
-//     password on a TTY, and this keeps secrets off argv (argv is readable by
-//     any same-user process via `ps`). We never store or log them ourselves.
+//   • auth login passes -e/-p/--auth-code on argv. The bundled ipatool refuses
+//     password prompts when launched by a GUI, even if stdin is a PTY. The
+//     password is therefore briefly visible to same-user processes via `ps`;
+//     the app itself never stores or logs it.
 //   • download runs with `--format json` and we read the saved path from the
 //     JSON `output` key (no progress bar is drawn without a TTY).
 
+import CryptoKit
 import Foundation
 
 // ── Data shapes ─────────────────────────────────────────────────────────────────
@@ -46,6 +47,64 @@ struct CatalogEntry: Identifiable, Hashable {
 struct AccountInfo: Equatable {
     let name: String
     let email: String
+}
+
+enum OwnershipState: String, Codable, Equatable {
+    case owned
+    case notOwned
+    case error
+}
+
+struct OwnershipProbeResult: Equatable {
+    let state: OwnershipState
+    let message: String?
+}
+
+struct OwnershipCacheEntry: Codable, Equatable {
+    let appid: String
+    var name: String
+    var state: OwnershipState
+    var checkedAt: TimeInterval
+    var message: String?
+}
+
+struct OwnershipCache: Codable, Equatable {
+    var schemaVersion: Int
+    var accountKey: String
+    var country: String
+    var updatedAt: TimeInterval
+    var removedAppIDs: [String]
+    var entries: [String: OwnershipCacheEntry]
+}
+
+struct OwnedScanSnapshot: Equatable {
+    let removedOwned: [CatalogEntry]
+    let removedNotOwned: [CatalogEntry]
+    let errors: [CatalogEntry]
+}
+
+enum StoreListingState: String, Codable {
+    case available
+    case removed
+}
+
+private struct StoreAvailabilityCacheEntry: Codable {
+    var state: StoreListingState
+    var checkedAt: TimeInterval
+}
+
+private struct StoreAvailabilityCache: Codable {
+    var schemaVersion: Int
+    var country: String
+    var entries: [String: StoreAvailabilityCacheEntry]
+}
+
+struct StoreAvailabilityResult {
+    let available: Set<String>
+    let removed: Set<String>
+    let unknown: Set<String>
+    let cachedCount: Int
+    let requestCount: Int
 }
 
 enum LoginOutcome: Equatable {
@@ -146,7 +205,17 @@ struct AppPaths {
     }
     var downloadedList: URL { listsDir.appendingPathComponent("Downloaded_IDs.json") }
     var purchasedList: URL { listsDir.appendingPathComponent("Purchased_IDs.json") }
-    var ownedScanFile: URL { listsDir.appendingPathComponent("Owned_scan.json") }
+    // Owned_scan.json was account-agnostic in v1 and could leak stale results from
+    // one Apple ID into another session. It is intentionally left unread as a
+    // legacy file; v2 cache names contain only a one-way account hash.
+    var legacyOwnedScanFile: URL { listsDir.appendingPathComponent("Owned_scan.json") }
+    func ownedScanFile(accountKey: String) -> URL {
+        listsDir.appendingPathComponent("Owned_scan_v2_\(String(accountKey.prefix(16))).json")
+    }
+    func storeAvailabilityFile(country: String) -> URL {
+        let safe = country.lowercased().filter { $0.isLetter || $0.isNumber }
+        return listsDir.appendingPathComponent("Store_availability_\(safe.isEmpty ? "default" : safe).json")
+    }
     var langConfigFile: URL { root.appendingPathComponent("Lang_Config.txt") }
     var ipatoolHome: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ipatool") }
     var accountFile: URL { ipatoolHome.appendingPathComponent("account") }
@@ -235,84 +304,28 @@ struct Backend {
         return AccountInfo(name: Self.str(d["name"]), email: Self.str(d["email"]))
     }
 
+    static func authLoginArguments(email: String, password: String, authCode: String?) -> [String] {
+        var args = ["--format", "json", "auth", "login", "-e", email, "-p", password]
+        if let code = authCode, !code.isEmpty { args += ["--auth-code", code] }
+        return args
+    }
+
     func authLogin(email: String, password: String, authCode: String?) throws -> LoginOutcome {
-        // The password never goes on argv (any same-user process can read argv via
-        // `ps`). ipatool only prompts for a hidden password when stdin is a TTY, so
-        // the child gets a PTY slave as stdin and we type the secrets into the PTY
-        // master: first the password, then the 2FA code if we have one. Closing the
-        // master right after delivers EOF once the buffer drains, so a login that
-        // unexpectedly needs a code we don't have exits instead of hanging on the
-        // prompt (its stderr then contains "Enter 2FA code:", mapped below).
-        let args = ["--format", "json", "auth", "login", "-e", email]
-        var master: Int32 = -1
-        var slave: Int32 = -1
-        guard openpty(&master, &slave, nil, nil, nil) == 0 else {
-            throw BackendError.message("cannot allocate a terminal for the login prompt")
-        }
-        let masterHandle = FileHandle(fileDescriptor: master, closeOnDealloc: false)
-        let slaveHandle = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
-
-        let proc = Process()
-        proc.executableURL = paths.ipatool
-        proc.arguments = args
-        let out = Pipe(); let err = Pipe()
-        proc.standardOutput = out
-        proc.standardError = err
-        proc.standardInput = slaveHandle
-        do { try proc.run() } catch {
-            try? masterHandle.close(); try? slaveHandle.close()
-            throw BackendError.message("cannot launch ipatool: \(error.localizedDescription)")
-        }
-        try? slaveHandle.close() // the child owns its copy now
-
-        var secrets = password + "\n"
-        if let code = authCode, !code.isEmpty { secrets += code + "\n" }
-        try? masterHandle.write(contentsOf: Data(secrets.utf8))
-        try? masterHandle.close()
-
-        var errData = Data()
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            errData = err.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        let outData = out.fileHandleForReading.readDataToEndOfFile()
-        group.wait()
-        proc.waitUntilExit()
-
-        let outStr = String(decoding: outData, as: UTF8.self)
-        let errStr = String(decoding: errData, as: UTF8.self)
-        if proc.terminationStatus == 0 {
-            if let d = Self.jsonObject(from: outStr) {
+        let args = Self.authLoginArguments(email: email, password: password, authCode: authCode)
+        let r = try run(paths.ipatool, args)
+        if r.code == 0 {
+            if let d = Self.jsonObject(from: r.out) {
                 return .success(AccountInfo(name: Self.str(d["name"]), email: Self.str(d["email"])))
             }
             return .success(AccountInfo(name: "", email: email))
         }
-        let blob = (errStr + outStr).lowercased()
+        let blob = (r.err + r.out).lowercased()
         if blob.contains("two-factor") || blob.contains("auth-code")
             || blob.contains("auth code") || blob.contains("2fa code") {
             return .twoFactorRequired
         }
-        let m = Self.cleanLoginError(errStr)
+        let m = r.err.trimmingCharacters(in: .whitespacesAndNewlines)
         throw BackendError.message(m.isEmpty ? "login failed" : m)
-    }
-
-    // Strip ipatool's interactive prompt noise ("Enter password: ****") from
-    // stderr so the user sees only the actual error line.
-    private static func cleanLoginError(_ err: String) -> String {
-        return err
-            .split(separator: "\n")
-            .map { line -> String in
-                var s = String(line)
-                for prompt in ["Enter password: ", "Enter 2FA code: "] {
-                    if let r = s.range(of: prompt) { s = String(s[r.upperBound...]) }
-                }
-                return s.trimmingCharacters(in: CharacterSet(charactersIn: "*").union(.whitespaces))
-            }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func authRevoke() {
@@ -541,17 +554,76 @@ struct Backend {
     }
 
     // ── Ownership scan ──
+    static func stableHash(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func accountKey(email: String) -> String {
+        stableHash(email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    func ownershipCacheFile(accountEmail: String) -> URL {
+        paths.ownedScanFile(accountKey: Self.accountKey(email: accountEmail))
+    }
+
+    func loadOwnershipCache(accountEmail: String, country: String = "ru") -> OwnershipCache {
+        let key = Self.accountKey(email: accountEmail)
+        let empty = OwnershipCache(schemaVersion: 2, accountKey: key, country: country,
+                                   updatedAt: 0, removedAppIDs: [], entries: [:])
+        guard !key.isEmpty,
+              let data = try? Data(contentsOf: paths.ownedScanFile(accountKey: key)),
+              let cache = try? JSONDecoder().decode(OwnershipCache.self, from: data),
+              cache.schemaVersion == 2, cache.accountKey == key, cache.country == country else {
+            return empty
+        }
+        return cache
+    }
+
+    func saveOwnershipCache(_ cache: OwnershipCache) {
+        paths.ensureDirs()
+        var value = cache
+        value.updatedAt = Date().timeIntervalSince1970
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(value) else { return }
+        try? data.write(to: paths.ownedScanFile(accountKey: value.accountKey), options: .atomic)
+    }
+
+    func loadOwnedScan(accountEmail: String, country: String = "ru") -> OwnedScanSnapshot? {
+        let file = ownershipCacheFile(accountEmail: accountEmail)
+        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+        let cache = loadOwnershipCache(accountEmail: accountEmail, country: country)
+        let removed = Set(cache.removedAppIDs)
+        func rows(_ state: OwnershipState) -> [CatalogEntry] {
+            cache.entries.values
+                .filter { removed.contains($0.appid) && $0.state == state }
+                .map { CatalogEntry(id: $0.appid, name: $0.name) }
+                .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+        return OwnedScanSnapshot(removedOwned: rows(.owned), removedNotOwned: rows(.notOwned),
+                                 errors: rows(.error))
+    }
+
     // Probe whether the signed-in Apple ID OWNS an app, without fully downloading it:
     // `download` WITHOUT --purchase fails fast ("you must purchase this app first")
     // when not owned, but starts transferring the IPA when owned. We watch a throwaway
-    // output dir for the first file / the process still running, then abort. No data
+    // output dir for the first file, then abort. A timeout without transfer is an error. No data
     // is kept (the temp dir is removed). Never touches the project's Apps/ folder.
-    func probeOwnership(appID: String) -> Bool {
+    func probeOwnership(appID: String) -> OwnershipProbeResult {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("ipa_probe_\(appID)_\(UUID().uuidString)")
         let outDir = base.appendingPathComponent("out")
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: base) }
+
+        let stdoutURL = base.appendingPathComponent("stdout.log")
+        let stderrURL = base.appendingPathComponent("stderr.log")
+        FileManager.default.createFile(atPath: stdoutURL.path, contents: nil)
+        FileManager.default.createFile(atPath: stderrURL.path, contents: nil)
+        guard let stdout = try? FileHandle(forWritingTo: stdoutURL),
+              let stderr = try? FileHandle(forWritingTo: stderrURL) else {
+            return OwnershipProbeResult(state: .error, message: "cannot create probe logs")
+        }
 
         func startedTransfer() -> Bool {
             ((try? FileManager.default.contentsOfDirectory(atPath: outDir.path))?.isEmpty == false)
@@ -560,59 +632,111 @@ struct Backend {
         let proc = Process()
         proc.executableURL = paths.ipatool
         proc.arguments = ["--format", "json", "download", "-i", appID, "-o", outDir.path]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
+        proc.standardOutput = stdout
+        proc.standardError = stderr
         proc.standardInput = FileHandle.nullDevice
-        do { try proc.run() } catch { return false }
+        do { try proc.run() } catch {
+            try? stdout.close(); try? stderr.close()
+            return OwnershipProbeResult(state: .error, message: error.localizedDescription)
+        }
 
         let deadline = Date().addingTimeInterval(6)
-        var owned = false
+        var transferStarted = false
         while proc.isRunning && Date() < deadline {
-            if startedTransfer() { owned = true; break }
+            if startedTransfer() { transferStarted = true; break }
             usleep(150_000)   // 0.15s
         }
+        let timedOut = proc.isRunning && !transferStarted
         if proc.isRunning {
-            owned = true       // still transferring after the window → owned
             proc.terminate()
         }
         proc.waitUntilExit()
-        if !owned && startedTransfer() { owned = true }   // tiny app finished within the window
-        return owned
+        try? stdout.close(); try? stderr.close()
+        if !transferStarted && startedTransfer() { transferStarted = true }
+        if transferStarted { return OwnershipProbeResult(state: .owned, message: nil) }
+
+        let out = (try? String(contentsOf: stdoutURL, encoding: .utf8)) ?? ""
+        let err = (try? String(contentsOf: stderrURL, encoding: .utf8)) ?? ""
+        let blob = (err + "\n" + out).trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self.classifyOwnershipFailure(output: blob, timedOut: timedOut,
+                                             exitCode: proc.terminationStatus)
+    }
+
+    static func classifyOwnershipFailure(output blob: String, timedOut: Bool,
+                                         exitCode: Int32) -> OwnershipProbeResult {
+        let lower = blob.lowercased()
+        if lower.contains("must purchase this app first") || lower.contains("license is required")
+            || lower.contains("license required") || lower.contains("license not found") {
+            return OwnershipProbeResult(state: .notOwned, message: nil)
+        }
+        let detail: String
+        if timedOut {
+            detail = "ownership probe timed out before a transfer started"
+        } else if blob.isEmpty {
+            detail = "ownership probe failed (exit \(exitCode))"
+        } else {
+            detail = String(blob.suffix(600))
+        }
+        return OwnershipProbeResult(state: .error, message: detail)
     }
 
     // Which of these app ids are currently available in the App Store storefront
     // (default: ru). Uses the PUBLIC iTunes Lookup API — no Apple ID, no account risk.
-    func storeAvailability(appIDs: [String], country: String = "ru") -> Set<String> {
-        var found = Set<String>()
-        var i = 0
-        while i < appIDs.count {
-            let chunk = Array(appIDs[i..<min(i + 20, appIDs.count)])
-            i += 20
+    // Successful answers are cached per ID for 24h; network failures stay unknown
+    // instead of being misclassified as removed.
+    func storeAvailability(appIDs: [String], country: String = "ru",
+                           cacheTTL: TimeInterval = 24 * 60 * 60) -> StoreAvailabilityResult {
+        let ids = Array(Set(appIDs.filter { !$0.isEmpty })).sorted()
+        let now = Date().timeIntervalSince1970
+        let cacheFile = paths.storeAvailabilityFile(country: country)
+        var cache = StoreAvailabilityCache(schemaVersion: 1, country: country, entries: [:])
+        if let data = try? Data(contentsOf: cacheFile),
+           let decoded = try? JSONDecoder().decode(StoreAvailabilityCache.self, from: data),
+           decoded.schemaVersion == 1, decoded.country == country {
+            cache = decoded
+        }
+
+        var available = Set<String>()
+        var removed = Set<String>()
+        var pending: [String] = []
+        var cachedCount = 0
+        for id in ids {
+            if let e = cache.entries[id], now - e.checkedAt < cacheTTL {
+                cachedCount += 1
+                if e.state == .available { available.insert(id) } else { removed.insert(id) }
+            } else {
+                pending.append(id)
+            }
+        }
+
+        var requestCount = 0
+        for start in stride(from: 0, to: pending.count, by: 100) {
+            let chunk = Array(pending[start..<min(start + 100, pending.count)])
             let ids = chunk.joined(separator: ",")
             guard let url = URL(string: "https://itunes.apple.com/lookup?country=\(country)&id=\(ids)"),
                   let data = try? Data(contentsOf: url),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let results = obj["results"] as? [[String: Any]] else { continue }
-            for r in results { let tid = Self.str(r["trackId"]); if !tid.isEmpty { found.insert(tid) } }
+            requestCount += 1
+            let found = Set(results.compactMap { r -> String? in
+                let tid = Self.str(r["trackId"])
+                return tid.isEmpty ? nil : tid
+            })
+            for id in chunk {
+                let state: StoreListingState = found.contains(id) ? .available : .removed
+                cache.entries[id] = StoreAvailabilityCacheEntry(state: state, checkedAt: now)
+                if state == .available { available.insert(id) } else { removed.insert(id) }
+            }
         }
-        return found
-    }
-
-    func saveOwnedScan(removedOwned: [CatalogEntry], removedNotOwned: [CatalogEntry]) {
         paths.ensureDirs()
-        func enc(_ xs: [CatalogEntry]) -> [[String: String]] { xs.map { ["appid": $0.id, "name": $0.name] } }
-        let obj: [String: Any] = ["removedOwned": enc(removedOwned), "removedNotOwned": enc(removedNotOwned)]
-        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted]) {
-            try? data.write(to: paths.ownedScanFile)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(cache) {
+            try? data.write(to: cacheFile, options: .atomic)
         }
-    }
-
-    func loadOwnedScan() -> (removedOwned: [CatalogEntry], removedNotOwned: [CatalogEntry])? {
-        guard let data = try? Data(contentsOf: paths.ownedScanFile),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        func dec(_ key: String) -> [CatalogEntry] {
-            (obj[key] as? [[String: Any]] ?? []).map { CatalogEntry(id: Self.str($0["appid"]), name: Self.str($0["name"])) }
-        }
-        return (dec("removedOwned"), dec("removedNotOwned"))
+        let known = available.union(removed)
+        return StoreAvailabilityResult(available: available, removed: removed,
+                                       unknown: Set(ids).subtracting(known),
+                                       cachedCount: cachedCount, requestCount: requestCount)
     }
 }

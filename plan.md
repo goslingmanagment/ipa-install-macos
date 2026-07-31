@@ -112,19 +112,20 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` todo
 ### Phase 5 — macOS-only extra: **Ownership scan**  ✅ done
 The bundled catalog is just IDs; it doesn't know which apps *your* Apple ID owns. The scan closes that
 gap, and only for what matters: apps **removed from the store** that you can still recover.
-- [x] `ipa_install/scan.py` — **two-phase, account-frugal**:
-  1. **Filter (free, no account risk):** the public **iTunes Lookup API** tells which catalog apps are
-     **removed** from the store (~270 of 462 for RU). In-store apps are skipped — you can install those normally.
-  2. **Probe ownership ONLY on the removed subset:** `download` **without** `--purchase` (not owned → fast
-     fail; owned → transfer starts, aborted early in a temp dir, `Apps/` untouched). ~42% fewer requests
-     against the Apple ID than probing the whole catalog.
-  Result → `Lists/Owned_scan.json` (`{removedOwned, removedNotOwned}`, shared by GUI + TUI).
+- [x] `ipa_install/scan.py` — **two-phase, account-frugal and incremental**:
+  1. **Filter (free, no account risk):** public iTunes Lookup answers are cached per ID for 24h and
+     fetched in batches of 100. Failures stay `unknown`, never `removed`.
+  2. **Probe ownership ONLY on new confirmed-removed IDs and previous errors:** `download` without
+     `--purchase`; completed `owned`/`notOwned` answers are reused, so a cached repeat makes zero
+     account requests. Results are saved after every probe and are tri-state.
+  Result → account-specific `Lists/Owned_scan_v2_<hash>.json`; legacy global `Owned_scan.json` is ignored.
 - [x] **TUI**: menu item **16** "Найти мои приложения (скан владения)" with a personal-account warning + progress.
-- [x] **GUI**: Lists tab gets a **Scan my apps** button (warning alert → filter → probe progress/cancel) and two
-  new sources — **"Мои — удалены из App Store"** (recoverable) / **"Удалены из стора — не куплены"**; result persists.
+- [x] **GUI**: Lists tab has incremental **Scan my apps**, a targeted **Check ID** path (at most one
+  account request), and three result sources: recoverable / not owned / retryable errors.
 - [x] `tools/scan_owned.py` — thin CLI over `ipa_install.scan` (`--limit`/`--ids` for spot checks).
-- ⚠️ Guardrail: a probe is a real (aborted) download request; the removed subset is still hundreds of
-  requests — gate behind explicit consent, keep the delay, prefer a disposable Apple ID.
+- ⚠️ Guardrail: a new probe is a real aborted download request. Keep explicit consent and the serial
+  delay. The backend has no supported bulk purchase-history command; undocumented private endpoints
+  are deliberately not used (`docs/ownership-scan.md`).
 
 ---
 

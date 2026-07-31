@@ -399,8 +399,7 @@ def clear_data() -> None:
 
 # ── menu dispatch ───────────────────────────────────────────────────────────────
 def ownership_scan_flow() -> None:
-    """Menu 16 (macOS) — probe the catalog for apps this Apple ID owns, then split
-    owned apps into removed-from-store vs still-in-store. See :mod:`scan` for the why."""
+    """Menu 16 — account-scoped, incremental ownership scan."""
     entries = [(e["Id"], e["Name"]) for e in library.github_list()]
     if not entries:
         error(tr("ErrorListLoadError"))
@@ -412,11 +411,23 @@ def ownership_scan_flow() -> None:
     separator()
     print(tr("ScanFiltering"))
 
-    def on_progress(i, total, app_id, name, owned):
-        print(f"[{i}/{total}] {'✓' if owned else ' '} {_trunc(name, 48)}")
+    try:
+        account_email = str(ipatool.auth_info().get("email", "")).strip()
+    except Exception as exc:
+        error(str(exc))
+        return
+    if not account_email:
+        error(tr("AuthFail"))
+        return
+
+    def on_progress(i, total, app_id, name, result):
+        mark = "✓" if result.state == scan.OwnershipState.OWNED else (
+            "·" if result.state == scan.OwnershipState.NOT_OWNED else "!"
+        )
+        print(f"[{i}/{total}] {mark} {_trunc(name, 48)}")
 
     try:
-        result = scan.scan_catalog(entries, on_progress=on_progress)
+        result = scan.scan_catalog(entries, account_email=account_email, on_progress=on_progress)
     except KeyboardInterrupt:
         print()
         error(tr("ScanCancelled"))
@@ -424,10 +435,13 @@ def ownership_scan_flow() -> None:
 
     recoverable = result["removed_owned"]
     not_owned = result["removed_not_owned"]
-    scan.save_owned_scan(recoverable, not_owned)
+    failures = result["errors"]
 
     separator()
-    print(tr("ScanDoneMsg", result["removed_total"], len(recoverable)))
+    print(tr("ScanDoneMsg", result["removed_total"], len(recoverable),
+             result["pending_total"], len(failures)))
+    if result["store_unknown"]:
+        print(tr("ScanUnknownStore", result["store_unknown"]))
     if not recoverable:
         print(tr("ScanNoRecoverable"))
     else:
@@ -439,6 +453,11 @@ def ownership_scan_flow() -> None:
     print(tr("ScanNotOwnedHeader", len(not_owned)))
     for e in not_owned:
         print(f"  {e['appid']}  {e['name']}")
+    if failures:
+        separator()
+        print(tr("ScanErrorHeader", len(failures)))
+        for e in failures:
+            print(f"  {e['appid']}  {e['name']}")
     separator()
     print(tr("ScanSaved"))
 

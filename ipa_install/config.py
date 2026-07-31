@@ -32,7 +32,8 @@ COOKIES_FILE = IPATOOL_HOME / "cookies"
 LANG_CONFIG_FILE = PROJECT_ROOT / "Lang_Config.txt"
 PURCHASED_LIST = LISTS_DIR / "Purchased_IDs.json"
 DOWNLOADED_LIST = LISTS_DIR / "Downloaded_IDs.json"
-OWNED_SCAN = LISTS_DIR / "Owned_scan.json"
+# Legacy v1 path. Deliberately not read: it was shared across Apple IDs.
+LEGACY_OWNED_SCAN = LISTS_DIR / "Owned_scan.json"
 APPS_ID_LIST_TXT = ASSETS_DIR / "Apps_ID_List.txt"
 
 GITHUB_URL = "https://github.com/kda2495/IPA_Downloader"

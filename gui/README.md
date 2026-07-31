@@ -44,12 +44,13 @@ and a **GitHub** button that opens the project page (14).
 - **Lists** (Списки) — browse the offline catalog, the saved Purchased/Downloaded lists, or the
   "not yet downloaded / purchased" subsets, multi‑select, then **Purchase** (7),
   **Download latest** (8), or **Download version…** (9). Also hosts **Scan my apps** (macOS extra),
-  which finds the apps *this* Apple ID can **recover**. It is account‑frugal: first the free public
-  iTunes API filters the catalog to apps **removed from the store** (in‑store apps are skipped — you can
-  install those normally), then an aborted `download` probe runs **only** on the removed subset (gentle,
-  with pauses, behind a personal‑account warning). Two result sources: **"Mine — removed from App Store"**
-  (owned + removed → recoverable only via this tool) and **"Removed from store — not owned"**. Cached to
-  `Lists/Owned_scan.json` (shared with the TUI's menu 16).
+  which finds the apps *this* Apple ID can **recover**. Public availability is cached per ID for 24 hours
+  and queried in batches of 100. An aborted `download` probe runs only for confirmed-removed IDs that are
+  new for this account or previously failed; completed answers are reused forever. A **Check ID** field is
+  the preferred path when the numeric ID is known (at most one authenticated request). Results have three
+  states: owned, not owned, and retryable error. Cache files are scoped by a SHA-256 account key, never by
+  raw email; the legacy account-agnostic `Lists/Owned_scan.json` is ignored. See
+  [../docs/ownership-scan.md](../docs/ownership-scan.md).
 - **Device** (Устройство) — pick a connected device, **Pair** it (taps "Trust" on device), see the
   `Apps/` library with each IPA's minimum iOS (10), multi‑select and **Install to device** (11,
   runs `ideviceinstaller install`).
